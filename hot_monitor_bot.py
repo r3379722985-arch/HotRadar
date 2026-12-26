@@ -367,19 +367,97 @@ def jaccard_sets(ga: Set[str], gb: Set[str]) -> float:
     return (len(ga & gb) / union) if union else 0.0
 
 
+class TitleGrams(set):
+    """Set[str] subclass carrying normalized title for conflict-aware dedup."""
+
+    __slots__ = ("norm_title",)
+
+    def __init__(self, norm_title: str, grams: Optional[Set[str]] = None) -> None:
+        super().__init__(char_2grams(norm_title) if grams is None else grams)
+        self.norm_title = norm_title
+
+
+_ANTONYM_PAIRS: Tuple[Tuple[str, str], ...] = (
+    ("涨价", "降价"), ("提价", "降价"), ("上涨", "下跌"), ("大涨", "大跌"),
+    ("暴涨", "暴跌"), ("上调", "下调"), ("加息", "降息"), ("增持", "减持"),
+    ("买入", "卖出"), ("利好", "利空"), ("盈利", "亏损"), ("增长", "下滑"),
+    ("增长", "下降"), ("上升", "下降"), ("突破", "跌破"), ("批准", "驳回"),
+    ("批准", "否决"), ("通过", "否决"), ("支持", "反对"), ("同意", "拒绝"),
+    ("允许", "禁止"), ("解禁", "封禁"), ("开放", "关闭"), ("开启", "关闭"),
+    ("上线", "下线"), ("上架", "下架"), ("开源", "闭源"), ("免费", "收费"),
+    ("取消", "恢复"), ("暂停", "恢复"), ("停止", "启动"), ("放弃", "重启"),
+    ("收购", "出售"), ("入职", "离职"), ("招聘", "裁员"), ("扩招", "裁员"),
+    ("胜诉", "败诉"), ("获胜", "落败"), ("承认", "否认"), ("证实", "辟谣"),
+    ("确认", "否认"), ("宣布", "否认"), ("升级", "降级"), ("提速", "降速"),
+    ("放宽", "收紧"), ("升温", "降温"), ("提前", "推迟"), ("提前", "延期"),
+)
+_SINGLE_CHAR_ANTONYMS: Set[Tuple[str, str]] = {
+    ("涨", "降"), ("涨", "跌"), ("加", "降"), ("加", "减"), ("升", "降"),
+    ("增", "减"), ("多", "少"), ("开", "关"), ("进", "退"), ("买", "卖"),
+    ("赢", "输"), ("胜", "败"), ("盈", "亏"), ("高", "低"), ("大", "小"),
+    ("早", "晚"), ("前", "后"), ("新", "旧"), ("停", "启"), ("禁", "放"),
+    ("正", "反"), ("是", "否"), ("有", "无"), ("未", "已"),
+}
+_CN_DIGITS = set("零〇一二两三四五六七八九十百千万亿")
+_NEGATION_MARKERS = {
+    "不", "未", "非", "没", "没有", "不再", "不会", "并未",
+    "否认", "辟谣", "取消", "禁止", "拒绝", "停止", "暂停", "放弃",
+}
+
+
+def _titles_conflict(norm_a: str, norm_b: str) -> bool:
+    if not norm_a or not norm_b or norm_a == norm_b:
+        return False
+    toks_a = set(re.findall(r"[a-z0-9]+", norm_a))
+    toks_b = set(re.findall(r"[a-z0-9]+", norm_b))
+    if (toks_a - toks_b) and (toks_b - toks_a):
+        return True
+    for w1, w2 in _ANTONYM_PAIRS:
+        if (w1 in norm_a and w2 in norm_b and w2 not in norm_a and w1 not in norm_b) or (
+            w2 in norm_a and w1 in norm_b and w1 not in norm_a and w2 not in norm_b
+        ):
+            return True
+    import difflib
+
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, norm_a, norm_b).get_opcodes():
+        if tag == "replace":
+            da, db = norm_a[i1:i2], norm_b[j1:j2]
+            if (da, db) in _SINGLE_CHAR_ANTONYMS or (db, da) in _SINGLE_CHAR_ANTONYMS:
+                return True
+            if (da in _NEGATION_MARKERS) != (db in _NEGATION_MARKERS):
+                return True
+            if da and db and da != db and all(c in _CN_DIGITS for c in da) and all(c in _CN_DIGITS for c in db):
+                return True
+        elif tag in ("insert", "delete"):
+            diff = norm_b[j1:j2] if tag == "insert" else norm_a[i1:i2]
+            if diff in _NEGATION_MARKERS:
+                return True
+    return False
+
+
+def _is_truthy_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0 and val == val
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
 def parse_timestamp(raw: Any) -> float:
     now = time.time()
-    if raw is None or raw == "":
-        return now
+    if raw is None or raw == "" or isinstance(raw, bool):
+        return 0.0
     if isinstance(raw, (int, float)):
         ts = float(raw)
         if ts > 1e12:
             ts /= 1000.0
-        return ts if 946684800 < ts < now + 86400 else now
+        return ts if 946684800 < ts < now + 86400 else 0.0
 
     s = str(raw).strip()
     if not s:
-        return now
+        return 0.0
     if s.isdigit():
         return parse_timestamp(int(s))
 
@@ -390,7 +468,7 @@ def parse_timestamp(raw: Any) -> float:
     try:
         dt = datetime.datetime.fromisoformat(iso)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=datetime.timezone.utc)
+            dt = dt.replace(tzinfo=BJT)
         return dt.timestamp()
     except ValueError:
         pass
@@ -399,7 +477,7 @@ def parse_timestamp(raw: Any) -> float:
         dt = email.utils.parsedate_to_datetime(s)
         if dt is not None:
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=datetime.timezone.utc)
+                dt = dt.replace(tzinfo=BJT)
             return dt.timestamp()
     except (TypeError, ValueError, IndexError):
         pass
@@ -410,15 +488,18 @@ def parse_timestamp(raw: Any) -> float:
             return dt.replace(tzinfo=BJT).timestamp()
         except ValueError:
             continue
-    return now
+    return 0.0
 
 
 def format_bjt_time(ts: float) -> str:
     try:
-        dt = datetime.datetime.fromtimestamp(ts, tz=BJT)
+        val = float(ts)
+        if not (val > 0):
+            return "时间未知"
+        dt = datetime.datetime.fromtimestamp(val, tz=BJT)
         return dt.strftime("%m-%d %H:%M")
     except Exception:
-        return datetime.datetime.now(BJT).strftime("%m-%d %H:%M")
+        return "时间未知"
 
 
 def parse_quiet_range(spec: str) -> Optional[Tuple[int, int]]:
@@ -1203,7 +1284,7 @@ class HotItem:
     url_hash: str = ""
     norm_title: str = ""
     created_at: float = 0.0
-    pushed: int = 0  # 0=未评估/手动暂存, 1=已推送/基线, 2=AI已筛选淘汰
+    pushed: int = 0  # 0=待推送临时行, 1=已推送/基线, 2=AI已筛选淘汰, 3=手动/hot暂存
     ai_summary: str = ""
     ai_reason: str = ""
     cached_context: str = ""
@@ -1217,8 +1298,8 @@ class HotItem:
             self.url_hash = hash_key(self.canonical_url)
         else:
             self.url_hash = hash_key(f"{self.source}:{self.norm_title}")
-        if self.published_at <= 0:
-            self.published_at = time.time()
+        if not self.published_at or self.published_at < 0:
+            self.published_at = 0.0
 
 
 class Storage:
@@ -1321,16 +1402,16 @@ class Storage:
             cached_context=row["cached_context"],
         )
 
-    def get_recent_dedup_state(self, hours: int = 48) -> Tuple[Set[str], List[Set[str]]]:
+    def get_recent_dedup_state(self, hours: int = 14 * 24) -> Tuple[Set[str], List[Set[str]]]:
         """Return seen url_hashes and precomputed 2-gram sets from the last N hours."""
         cutoff = time.time() - hours * 3600
         with self._lock:
             rows = self._conn.execute(
-                "SELECT url_hash, norm_title FROM items WHERE created_at >= ?",
+                "SELECT url_hash, norm_title FROM items WHERE created_at >= ? AND pushed IN (1, 2)",
                 (cutoff,),
             ).fetchall()
         hashes = {r["url_hash"] for r in rows}
-        title_grams = [char_2grams(r["norm_title"]) for r in rows if r["norm_title"]]
+        title_grams: List[Set[str]] = [TitleGrams(r["norm_title"]) for r in rows if r["norm_title"]]
         return hashes, title_grams
 
     def find_by_url_hash(self, url_hash: str) -> Optional[HotItem]:
@@ -1381,7 +1462,7 @@ class Storage:
         existing = self.find_by_url_hash(item.url_hash)
         if existing:
             return existing
-        return self.insert_item(item, pushed=0)
+        return self.insert_item(item, pushed=3)
 
     def get_item(self, item_id: int) -> Optional[HotItem]:
         with self._lock:
@@ -1400,6 +1481,10 @@ class Storage:
                 """,
                 (ai_summary, ai_reason, item_id),
             )
+
+    def delete_pending_item(self, item_id: int) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM items WHERE id = ? AND pushed = 0", (item_id,))
 
     def update_cached_context(self, item_id: int, context: str) -> None:
         with self._lock, self._conn:
@@ -1629,7 +1714,9 @@ class SourceFetcher:
         for entry in raw_list:
             if not isinstance(entry, dict):
                 continue
-            if entry.get("is_commercial"):
+            stat_datas = entry.get("stat_datas")
+            stat_comm = stat_datas.get("is_commercial") if isinstance(stat_datas, dict) else None
+            if _is_truthy_flag(entry.get("is_commercial")) or _is_truthy_flag(stat_comm):
                 continue
             kw = (entry.get("show_name") or entry.get("keyword") or "").strip()
             if not kw:
@@ -1676,9 +1763,10 @@ class SourceFetcher:
 
         items: List[HotItem] = []
         now = time.time()
-        # 跳过首条置顶（无论是否带 isTop 标记，首条必跳，后续任何 isTop 项也跳过）
+        # 仅跳过真正的置顶项；若完全无 isTop 字段则保留首条兜底跳过
+        has_top_flag = any("isTop" in e for e in extracted)
         for idx, entry in enumerate(extracted):
-            if idx == 0 or bool(entry.get("isTop")):
+            if _is_truthy_flag(entry.get("isTop")) or (not has_top_flag and idx == 0):
                 continue
             word = (entry.get("word") or entry.get("query") or "").strip()
             if not word:
@@ -1702,43 +1790,88 @@ class SourceFetcher:
                 break
         return items
 
-    def fetch_source(self, src: Dict[str, str], limit: int = 12) -> List[HotItem]:
+    def fetch_source_status(self, src: Dict[str, str], limit: int = 12) -> Tuple[List[HotItem], bool]:
+        import copy
+
+        class _HttpStatusProxy:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+                self.failed = False
+
+            def _record(self, resp: Any) -> Any:
+                st = getattr(resp, "status", 200)
+                self.failed = st < 200 or st >= 300 or not getattr(resp, "body", b"")
+                return resp
+
+            def request(self, *args: Any, **kwargs: Any) -> Any:
+                return self._record(self._inner.request(*args, **kwargs))
+
+            def get(self, *args: Any, **kwargs: Any) -> Any:
+                return self._record(self._inner.get(*args, **kwargs))
+
+            def __getattr__(self, attr: str) -> Any:
+                return getattr(self._inner, attr)
+
+        worker = copy.copy(self)
+        proxy = _HttpStatusProxy(self.http) if getattr(self, "http", None) is not None else None
+        if proxy is not None:
+            worker.http = proxy
         stype = src["type"]
         try:
             if stype == "rss":
-                return self._fetch_rss(src, limit=limit)
-            if stype == "v2ex_json":
-                return self._fetch_v2ex(src, limit=limit)
-            if stype == "bili_hotword":
-                return self._fetch_bili_hotword(src, limit=limit)
-            if stype == "baidu_realtime":
-                return self._fetch_baidu_realtime(src, limit=limit)
+                res = worker._fetch_rss(src, limit=limit)
+            elif stype == "v2ex_json":
+                res = worker._fetch_v2ex(src, limit=limit)
+            elif stype == "bili_hotword":
+                res = worker._fetch_bili_hotword(src, limit=limit)
+            elif stype == "baidu_realtime":
+                res = worker._fetch_baidu_realtime(src, limit=limit)
+            else:
+                return [], False
+            return res, not (proxy is not None and proxy.failed)
         except SSRFBlockedError as exc:
             logger.warning("SSRF blocked source %s: %s", src["name"], exc)
         except Exception as exc:
             logger.warning("Fetch failed [%s]: %s", src["name"], exc)
-        return []
+        return [], False
 
-    def fetch_categories(self, categories: Sequence[str], limit_per_source: int = 12) -> List[HotItem]:
+    def fetch_source(self, src: Dict[str, str], limit: int = 12) -> List[HotItem]:
+        items, _ = self.fetch_source_status(src, limit=limit)
+        return items
+
+    def fetch_categories_with_status(
+        self, categories: Sequence[str], limit_per_source: int = 12
+    ) -> Tuple[List[HotItem], Set[str], Set[str]]:
         cat_set = set(categories)
         targets = [s for s in DATA_SOURCES if s["category"] in cat_set]
         if not targets:
-            return []
+            return [], set(), set()
         collected: List[HotItem] = []
+        ok_sources: Set[str] = set()
+        failed_sources: Set[str] = set()
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as pool:
             future_map = {
-                pool.submit(self.fetch_source, src, limit_per_source): src["name"]
+                pool.submit(self.fetch_source_status, src, limit_per_source): src["name"]
                 for src in targets
             }
             for fut in concurrent.futures.as_completed(future_map):
                 name = future_map[fut]
                 try:
-                    res = fut.result()
-                    logger.debug("Source %-18s -> %d items", name, len(res))
+                    res, ok = fut.result()
+                    logger.debug("Source %-18s -> %d items (ok=%s)", name, len(res), ok)
                     collected.extend(res)
+                    if ok:
+                        ok_sources.add(name)
+                    else:
+                        failed_sources.add(name)
                 except Exception as exc:
                     logger.warning("Source worker error [%s]: %s", name, exc)
-        return collected
+                    failed_sources.add(name)
+        return collected, ok_sources, failed_sources
+
+    def fetch_categories(self, categories: Sequence[str], limit_per_source: int = 12) -> List[HotItem]:
+        items, _, _ = self.fetch_categories_with_status(categories, limit_per_source=limit_per_source)
+        return items
 
     def search_google_news(self, query: str, limit: int = 6) -> List[Tuple[str, str]]:
         """
@@ -2242,20 +2375,33 @@ class HotMonitorService:
         batch_hashes: Set[str] = set()
         batch_grams: List[Set[str]] = []
 
+        def _is_similar(cur_norm: str, cur_g: Set[str], other_g: Any) -> bool:
+            if isinstance(other_g, str):
+                other_norm = other_g
+                og: Set[str] = char_2grams(other_g)
+            else:
+                other_norm = getattr(other_g, "norm_title", "")
+                og = other_g
+            if jaccard_sets(cur_g, og) < threshold:
+                return False
+            if cur_norm and other_norm and _titles_conflict(cur_norm, other_norm):
+                return False
+            return True
+
         for item in raw_items:
             item.finalize()
             if item.url_hash in existing_hashes or item.url_hash in batch_hashes:
                 continue
             dup = False
-            cur_grams = char_2grams(item.norm_title) if item.norm_title else set()
+            cur_grams: Set[str] = TitleGrams(item.norm_title) if item.norm_title else set()
             if cur_grams:
                 for old_g in existing_title_grams:
-                    if jaccard_sets(cur_grams, old_g) >= threshold:
+                    if _is_similar(item.norm_title, cur_grams, old_g):
                         dup = True
                         break
                 if not dup:
                     for bg in batch_grams:
-                        if jaccard_sets(cur_grams, bg) >= threshold:
+                        if _is_similar(item.norm_title, cur_grams, bg):
                             dup = True
                             break
             if dup:
@@ -2272,10 +2418,11 @@ class HotMonitorService:
         """按来源分组排序后轮询交错，防止高产单源挤占低频优质源名额。"""
         kw_lowers = [k.lower() for k in keywords]
 
-        def score_key(it: HotItem) -> Tuple[int, float]:
+        def score_key(it: HotItem) -> Tuple[int, int, float]:
             hay = f"{it.title} {it.summary}".lower()
             kw_hits = sum(1 for k in kw_lowers if k in hay)
-            return (kw_hits, it.published_at)
+            ts = it.published_at or 0.0
+            return (kw_hits, 1 if ts > 0 else 0, ts)
 
         buckets: Dict[str, List[HotItem]] = {}
         for it in items:
@@ -2529,6 +2676,16 @@ class HotMonitorService:
 
     # --- Scheduled Polling Cycle ---
 
+    BASELINE_MAX_SOURCE_RETRIES = 6
+
+    def _fetch_with_status(
+        self, categories: Sequence[str], limit_per_source: int
+    ) -> Tuple[List[HotItem], Set[str], Set[str]]:
+        if hasattr(self.fetcher, "fetch_categories_with_status"):
+            return self.fetcher.fetch_categories_with_status(categories, limit_per_source=limit_per_source)
+        items = self.fetcher.fetch_categories(categories, limit_per_source=limit_per_source)
+        return items, {it.source for it in items}, set()
+
     def run_poll_cycle(self) -> None:
         if not self._poll_lock.acquire(blocking=False):
             return
@@ -2538,10 +2695,10 @@ class HotMonitorService:
             if pruned:
                 logger.info("Cleaned up %d items older than %d days", pruned, self.config.retention_days)
 
-            baseline_done = self.storage.get_setting("baseline_done", "0") == "1"
-            if not baseline_done:
+            baseline_state = self.storage.get_setting("baseline_done", "0")
+            if baseline_state == "0":
                 logger.info("First startup: silently ingesting baseline items...")
-                raw = self.fetcher.fetch_categories(ALL_CATEGORIES, limit_per_source=12)
+                raw, _, failed_sources = self._fetch_with_status(ALL_CATEGORIES, limit_per_source=12)
                 fresh = self._deduplicate_items(raw, set(), [], threshold=0.50)
                 if not fresh:
                     self._last_poll_summary = "首次基线抓取为空，将在下轮重试"
@@ -2549,9 +2706,15 @@ class HotMonitorService:
                     return
                 for it in fresh:
                     self.storage.insert_item(it, pushed=1)
-                self.storage.set_setting("baseline_done", "1")
-                self._last_poll_summary = f"首次静默基线写入 {len(fresh)} 条"
-                logger.info("Baseline initialized silently with %d items", len(fresh))
+                pending = {name: 1 for name in sorted(failed_sources)}
+                self.storage.set_setting("baseline_pending_sources", json.dumps(pending, ensure_ascii=False))
+                if pending:
+                    self.storage.set_setting("baseline_done", "partial")
+                    self._last_poll_summary = f"首次静默基线写入 {len(fresh)} 条（{len(pending)} 个来源失败待补录）"
+                else:
+                    self.storage.set_setting("baseline_done", "1")
+                    self._last_poll_summary = f"首次静默基线写入 {len(fresh)} 条"
+                logger.info("Baseline initialized silently with %d items (pending=%d)", len(fresh), len(pending))
                 return
 
             if not self.is_enabled():
@@ -2571,12 +2734,60 @@ class HotMonitorService:
                 return
 
             cats = self.get_categories()
-            raw_items = self.fetcher.fetch_categories(cats, limit_per_source=10)
-            existing_hashes, existing_grams = self.storage.get_recent_dedup_state(hours=48)
+            raw_items, ok_sources, failed_sources = self._fetch_with_status(cats, limit_per_source=10)
+            dedup_hours = max(1, int(self.config.retention_days)) * 24
+            existing_hashes, existing_grams = self.storage.get_recent_dedup_state(hours=dedup_hours)
+
+            # 对首次基线阶段失败的来源，在其恢复后的首次成功抓取中静默补录为基线
+            backfilled_cnt = 0
+            if baseline_state != "1":
+                pending_raw = self.storage.get_setting("baseline_pending_sources", "")
+                pending_map: Dict[str, int] = {}
+                if pending_raw:
+                    try:
+                        loaded = json.loads(pending_raw)
+                        if isinstance(loaded, dict):
+                            pending_map = {str(k): int(v) for k, v in loaded.items()}
+                    except Exception:
+                        pending_map = {}
+
+                if pending_map:
+                    recovered = {s for s in pending_map if s in ok_sources}
+                    if recovered:
+                        to_backfill = [it for it in raw_items if it.source in recovered]
+                        raw_items = [it for it in raw_items if it.source not in recovered]
+                        backfill_fresh = self._deduplicate_items(
+                            to_backfill, existing_hashes, existing_grams, threshold=0.50
+                        )
+                        for it in backfill_fresh:
+                            self.storage.insert_item(it, pushed=1)
+                            existing_hashes.add(it.url_hash)
+                            if it.norm_title:
+                                existing_grams.append(TitleGrams(it.norm_title))
+                        backfilled_cnt = len(backfill_fresh)
+                        for s in recovered:
+                            pending_map.pop(s, None)
+                    for s in list(pending_map):
+                        if s in failed_sources:
+                            pending_map[s] = pending_map.get(s, 0) + 1
+                            if pending_map[s] >= self.BASELINE_MAX_SOURCE_RETRIES:
+                                logger.warning(
+                                    "Baseline pending source [%s] failed %d times; stop waiting",
+                                    s,
+                                    pending_map[s],
+                                )
+                                pending_map.pop(s, None)
+                    self.storage.set_setting("baseline_pending_sources", json.dumps(pending_map, ensure_ascii=False))
+                if not pending_map:
+                    self.storage.set_setting("baseline_done", "1")
+
             fresh = self._deduplicate_items(raw_items, existing_hashes, existing_grams, threshold=0.50)
             if not fresh:
-                self._last_poll_summary = f"扫描 {len(raw_items)} 条，无新增"
-                logger.info("Poll done: %d raw, 0 fresh", len(raw_items))
+                if backfilled_cnt:
+                    self._last_poll_summary = f"静默补录基线 {backfilled_cnt} 条，扫描 {len(raw_items)} 条，无新增"
+                else:
+                    self._last_poll_summary = f"扫描 {len(raw_items)} 条，无新增"
+                logger.info("Poll done: %d raw, 0 fresh (backfilled=%d)", len(raw_items), backfilled_cnt)
                 return
 
             keywords = self.get_keywords()
@@ -2597,6 +2808,7 @@ class HotMonitorService:
 
             picked_map: Dict[int, Tuple[str, str]] = {idx: (s, r) for idx, s, r in picks}
             pushed_cnt = 0
+            failed_cnt = 0
 
             for idx, item in enumerate(window):
                 if idx in picked_map:
@@ -2608,16 +2820,31 @@ class HotMonitorService:
                     kb = self.build_write_keyboard(saved.id)
                     ok = True
                     if self.push_callback:
-                        ok = self.push_callback(push_chat_id, card_text, kb)
+                        try:
+                            ok = bool(self.push_callback(push_chat_id, card_text, kb))
+                        except Exception as exc:
+                            logger.warning("Push callback error for item %d: %s", saved.id, exc)
+                            ok = False
                     if ok:
                         self.storage.mark_pushed(saved.id, ai_summary=summary, ai_reason=reason)
                         pushed_cnt += 1
+                    else:
+                        self.storage.delete_pending_item(saved.id)
+                        failed_cnt += 1
                     time.sleep(0.6)
                 else:
                     # 已被 AI 筛选淘汰，落库防下轮重复送审
                     self.storage.insert_item(item, pushed=2)
 
-            if pushed_cnt == 0:
+            if pushed_cnt == 0 and failed_cnt > 0:
+                self._last_poll_summary = (
+                    f"扫描 {len(raw_items)} / 审阅 {len(window)} / 推送失败 {failed_cnt} 条（下轮重试）"
+                )
+            elif pushed_cnt > 0 and failed_cnt > 0:
+                self._last_poll_summary = (
+                    f"扫描 {len(raw_items)} / 审阅 {len(window)} / 推送 {pushed_cnt} 条，失败 {failed_cnt} 条（下轮重试）"
+                )
+            elif pushed_cnt == 0:
                 self._last_poll_summary = f"新增 {len(window)} 条，无重磅热点（保持安静）"
             else:
                 self._last_poll_summary = f"扫描 {len(raw_items)} / 审阅 {len(window)} / 推送 {pushed_cnt} 条"
